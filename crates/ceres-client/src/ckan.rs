@@ -100,6 +100,23 @@ pub struct CkanDataset {
     pub extras: serde_json::Map<String, Value>,
 }
 
+/// Stable order for paging through a catalog.
+const SORT_OLDEST_FIRST: &str = "metadata_modified asc";
+/// Order that puts the most recently modified record first.
+const SORT_NEWEST_FIRST: &str = "metadata_modified desc";
+
+/// Reads `metadata_modified`, which CKAN writes in UTC without an offset.
+fn modified_at(dataset: &CkanDataset) -> Option<DateTime<Utc>> {
+    let raw = dataset.extras.get("metadata_modified")?.as_str()?;
+    DateTime::parse_from_rfc3339(raw)
+        .map(|value| value.to_utc())
+        .or_else(|_| {
+            raw.parse::<chrono::NaiveDateTime>()
+                .map(|value| value.and_utc())
+        })
+        .ok()
+}
+
 /// HTTP client for interacting with CKAN open data portals.
 ///
 /// CKAN (Comprehensive Knowledge Archive Network) is an open-source data management
@@ -425,7 +442,43 @@ impl CkanClient {
     ) -> Result<Vec<CkanDataset>, AppError> {
         let since_str = since.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let fq = Some(format!("metadata_modified:[{} TO *]", since_str));
-        self.paginated_search(fq.as_deref()).await
+        let datasets = self.paginated_search(fq.as_deref()).await?;
+        if datasets.is_empty() {
+            self.verify_nothing_modified_since(since).await?;
+        }
+        Ok(datasets)
+    }
+
+    /// Confirms an empty incremental result against the newest record.
+    ///
+    /// Some portals answer every `metadata_modified` filter with `count: 0`
+    /// (opendata.aragon.es), which reads exactly like an up-to-date catalog.
+    /// Errors when a newer record exists, so the caller falls back to a full
+    /// sync. A portal that cannot answer the probe keeps its empty result.
+    async fn verify_nothing_modified_since(&self, since: DateTime<Utc>) -> Result<(), AppError> {
+        let mut page_delay = Self::PAGE_DELAY;
+        let timeout = HttpConfig::from_env().timeout;
+        let newest = match self
+            .fetch_search_page(None, 0, 1, SORT_NEWEST_FIRST, &mut page_delay, timeout)
+            .await
+        {
+            Ok((datasets, _)) => datasets.first().and_then(modified_at),
+            Err(error) => {
+                tracing::warn!(
+                    portal = %self.base_url,
+                    %error,
+                    "Could not confirm that the portal has nothing newer"
+                );
+                return Ok(());
+            }
+        };
+
+        match newest {
+            Some(newest) if newest > since => Err(AppError::Generic(format!(
+                "metadata_modified filter returned no datasets, but the newest record is from {newest} and the last sync from {since}"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Fetches all datasets from the portal using paginated `package_search`.
@@ -456,7 +509,14 @@ impl CkanClient {
 
         loop {
             match self
-                .fetch_search_page(fq, start, page_size, &mut page_delay, page_timeout)
+                .fetch_search_page(
+                    fq,
+                    start,
+                    page_size,
+                    SORT_OLDEST_FIRST,
+                    &mut page_delay,
+                    page_timeout,
+                )
                 .await
             {
                 Ok((datasets, total_count)) => {
@@ -550,6 +610,7 @@ impl CkanClient {
                             state.fq.as_deref(),
                             state.start,
                             state.page_size,
+                            SORT_OLDEST_FIRST,
                             &mut state.page_delay,
                             state.page_timeout,
                         )
@@ -621,7 +682,7 @@ impl CkanClient {
         let mut page_delay = Self::PAGE_DELAY;
         let timeout = HttpConfig::from_env().timeout;
         let (_, total) = self
-            .fetch_search_page(None, 0, 0, &mut page_delay, timeout)
+            .fetch_search_page(None, 0, 0, SORT_OLDEST_FIRST, &mut page_delay, timeout)
             .await?;
         Ok(total)
     }
@@ -638,6 +699,7 @@ impl CkanClient {
         fq: Option<&str>,
         start: usize,
         page_size: usize,
+        sort: &str,
         page_delay: &mut Duration,
         request_timeout: Duration,
     ) -> Result<(Vec<CkanDataset>, usize), AppError> {
@@ -651,7 +713,7 @@ impl CkanClient {
             pairs
                 .append_pair("rows", &page_size.to_string())
                 .append_pair("start", &start.to_string())
-                .append_pair("sort", "metadata_modified asc");
+                .append_pair("sort", sort);
         }
 
         // Page-level retry: if the request is rate-limited after exhausting
@@ -1014,6 +1076,82 @@ mod tests {
         let err = client.list_package_ids().await.unwrap_err().to_string();
         assert!(err.contains("error following redirect"), "{err}");
         assert!(!err.contains("SECRET"), "{err}");
+    }
+
+    /// Asks for changes since 2026-11-01 from a portal whose date filter
+    /// matches nothing; `probe` answers the unfiltered newest-first request.
+    async fn modified_since_with_empty_filter(
+        probe: wiremock::ResponseTemplate,
+    ) -> Result<Vec<CkanDataset>, AppError> {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/3/action/package_search"))
+            .and(query_param(
+                "fq",
+                "metadata_modified:[2026-11-01T00:00:00Z TO *]",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true, "result": {"count": 0, "results": []}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/3/action/package_search"))
+            .and(query_param_is_missing("fq"))
+            .and(query_param("sort", "metadata_modified desc"))
+            .respond_with(probe)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = CkanClient::new_with_api_base(
+            &server.uri(),
+            &format!("{}/api/3/action/", server.uri()),
+            None,
+        )
+        .unwrap();
+        client
+            .search_modified_since("2026-11-01T00:00:00Z".parse().unwrap())
+            .await
+    }
+
+    fn newest_record(modified: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "result": {"count": 1, "results": [
+                {"id": "a", "name": "a", "title": "A", "metadata_modified": modified}
+            ]}
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_empty_increment_with_a_newer_record_is_an_error() {
+        for modified in ["2026-11-30T02:00:18.258519", "2026-11-30T02:00:18+01:00"] {
+            let error = modified_since_with_empty_filter(newest_record(modified))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("2026-11-30"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_empty_increment_is_kept_when_nothing_is_newer() {
+        // data.gov's frozen mirror (#182): the filter works, nothing changed.
+        let datasets = modified_since_with_empty_filter(newest_record("2026-04-16T00:00:00"))
+            .await
+            .unwrap();
+        assert!(datasets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_empty_increment_is_kept_when_the_probe_fails() {
+        let datasets = modified_since_with_empty_filter(wiremock::ResponseTemplate::new(400))
+            .await
+            .unwrap();
+        assert!(datasets.is_empty());
     }
 
     #[test]

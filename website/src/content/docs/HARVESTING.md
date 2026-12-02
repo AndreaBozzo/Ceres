@@ -260,7 +260,7 @@ means the command failed before or outside the recoverable per-portal loop.
 
 When a portal supports modified-since querying, Ceres fetches only datasets changed since the last successful sync. The last sync timestamp is stored in `portal_sync_status`.
 
-On the first sync for a portal, or when `--full-sync` is passed, Ceres performs a full sync. If incremental sync is unsupported or fails, the service falls back to a full sync automatically.
+On the first sync for a portal, or when `--full-sync` is passed, Ceres performs a full sync. If incremental sync is unsupported or fails, the service falls back to a full sync automatically. On CKAN, an empty incremental result is checked against the newest record: if that record is newer than the last sync, the portal ignored the date filter and a full sync follows.
 
 This is what keeps repeated harvests operationally cheap.
 

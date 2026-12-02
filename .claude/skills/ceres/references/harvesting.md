@@ -20,7 +20,7 @@ When the portal supports it, Ceres fetches only datasets changed since the last 
 
 - **First sync** for a portal: full sync (fetches all datasets)
 - **Subsequent syncs**: incremental (only modified datasets)
-- **Fallback**: if incremental fails (portal doesn't support the filter), auto-fallback to full sync
+- **Fallback**: if incremental fails (portal doesn't support the filter), auto-fallback to full sync. On CKAN, an empty result with a newer record in the catalog counts as a failure
 - **Force full**: `--full-sync` flag bypasses incremental
 
 **Savings:** Instead of fetching all 50,000 datasets on every run, only the handful that changed are fetched.
