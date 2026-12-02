@@ -100,6 +100,8 @@ pub struct MockPortalClient {
     portal_url: String,
     datasets: Vec<MockPortalData>,
     terminal_skip_count: usize,
+    modified_ids: Option<Vec<String>>,
+    count_matches_catalog: bool,
 }
 
 impl MockPortalClient {
@@ -108,6 +110,8 @@ impl MockPortalClient {
             portal_url: portal_url.to_string(),
             datasets,
             terminal_skip_count: 0,
+            modified_ids: None,
+            count_matches_catalog: false,
         }
     }
 
@@ -179,8 +183,17 @@ impl PortalClient for MockPortalClient {
         &self,
         _since: DateTime<Utc>,
     ) -> Result<Vec<Self::PortalData>, AppError> {
-        // For testing, return all datasets as "modified"
-        Ok(self.datasets.clone())
+        // Without an explicit list, every dataset counts as modified.
+        Ok(self
+            .datasets
+            .iter()
+            .filter(|d| {
+                self.modified_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&d.id))
+            })
+            .cloned()
+            .collect())
     }
 
     async fn search_all_datasets(&self) -> Result<Vec<Self::PortalData>, AppError> {
@@ -202,6 +215,10 @@ impl PortalClient for MockPortalClient {
     async fn dataset_count(&self) -> Result<usize, AppError> {
         Ok(self.datasets.len())
     }
+
+    fn count_matches_catalog(&self) -> bool {
+        self.count_matches_catalog
+    }
 }
 
 // =============================================================================
@@ -213,6 +230,8 @@ impl PortalClient for MockPortalClient {
 pub struct MockPortalClientFactory {
     datasets: Vec<MockPortalData>,
     terminal_skip_count: usize,
+    modified_ids: Option<Vec<String>>,
+    count_matches_catalog: bool,
 }
 
 impl MockPortalClientFactory {
@@ -220,7 +239,17 @@ impl MockPortalClientFactory {
         Self {
             datasets,
             terminal_skip_count: 0,
+            modified_ids: None,
+            count_matches_catalog: false,
         }
+    }
+
+    /// Limits incremental results to these ids and sets whether the portal's
+    /// count can be compared with the stored rows.
+    pub fn incremental(mut self, modified_ids: &[&str], count_matches_catalog: bool) -> Self {
+        self.modified_ids = Some(modified_ids.iter().map(|id| id.to_string()).collect());
+        self.count_matches_catalog = count_matches_catalog;
+        self
     }
 
     pub fn with_terminal_skip_count(mut self, count: usize) -> Self {
@@ -241,8 +270,11 @@ impl PortalClientFactory for MockPortalClientFactory {
         _sparql_endpoint: Option<&str>,
         _ogc_endpoint: Option<&str>,
     ) -> Result<Self::Client, AppError> {
-        Ok(MockPortalClient::new(portal_url, self.datasets.clone())
-            .with_terminal_skip_count(self.terminal_skip_count))
+        let mut client = MockPortalClient::new(portal_url, self.datasets.clone())
+            .with_terminal_skip_count(self.terminal_skip_count);
+        client.modified_ids = self.modified_ids.clone();
+        client.count_matches_catalog = self.count_matches_catalog;
+        Ok(client)
     }
 }
 
@@ -271,6 +303,8 @@ pub struct MockDatasetStore {
     /// History of sync status records
     pub sync_history: Arc<Mutex<Vec<SyncStatusRecord>>>,
     stale_mark_calls: Arc<AtomicUsize>,
+    stale_ids: Arc<Mutex<std::collections::HashSet<String>>>,
+    last_sync: Option<DateTime<Utc>>,
 }
 
 /// Internal representation of a stored dataset.
@@ -286,7 +320,22 @@ impl MockDatasetStore {
             datasets: Arc::new(Mutex::new(HashMap::new())),
             sync_history: Arc::new(Mutex::new(Vec::new())),
             stale_mark_calls: Arc::new(AtomicUsize::new(0)),
+            stale_ids: Arc::default(),
+            last_sync: None,
         }
+    }
+
+    /// Makes later syncs incremental.
+    pub fn with_last_sync(mut self, last_sync: DateTime<Utc>) -> Self {
+        self.last_sync = Some(last_sync);
+        self
+    }
+
+    /// Returns the ids marked stale, sorted.
+    pub fn stale_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.stale_ids.lock().unwrap().iter().cloned().collect();
+        ids.sort();
+        ids
     }
 
     /// Returns the number of stored datasets.
@@ -401,11 +450,29 @@ impl DatasetStore for MockDatasetStore {
 
     async fn mark_stale_by_exclusion(
         &self,
-        _portal_url: &str,
-        _seen_ids: &[String],
+        portal_url: &str,
+        seen_ids: &[String],
     ) -> Result<u64, AppError> {
         self.stale_mark_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(0)
+        let datasets = self.datasets.lock().unwrap();
+        let mut stale = self.stale_ids.lock().unwrap();
+        stale.clear();
+        stale.extend(
+            datasets
+                .keys()
+                .filter(|(portal, id)| portal == portal_url && !seen_ids.contains(id))
+                .map(|(_, id)| id.clone()),
+        );
+        Ok(stale.len() as u64)
+    }
+
+    async fn count_live_datasets(&self, portal_url: &str) -> Result<usize, AppError> {
+        let datasets = self.datasets.lock().unwrap();
+        let stale = self.stale_ids.lock().unwrap();
+        Ok(datasets
+            .keys()
+            .filter(|(portal, id)| portal == portal_url && !stale.contains(id))
+            .count())
     }
 
     async fn upsert(&self, dataset: &NewDataset) -> Result<Uuid, AppError> {
@@ -509,8 +576,7 @@ impl DatasetStore for MockDatasetStore {
         &self,
         _portal_url: &str,
     ) -> Result<Option<DateTime<Utc>>, AppError> {
-        // Always return None to simulate first sync (full sync)
-        Ok(None)
+        Ok(self.last_sync)
     }
 
     async fn record_sync_status(

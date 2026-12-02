@@ -589,12 +589,95 @@ where
         .await
     }
 
+    /// Syncs a portal, then repeats in full when the incremental pass shows that
+    /// datasets were removed.
     async fn sync_portal_with_progress_cancellable_internal<R: ProgressReporter>(
         &self,
         options: SyncOptions<'_>,
         reporter: &R,
         cancel_token: CancellationToken,
     ) -> Result<SyncResult, AppError> {
+        let (incremental, mode) = self
+            .sync_portal_once(options, reporter, cancel_token.clone())
+            .await?;
+        if mode != Some(SyncMode::Incremental)
+            || !incremental.is_completed()
+            || self.config.dry_run
+            || cancel_token.is_cancelled()
+            || !self.removals_suspected(options).await
+        {
+            return Ok(incremental);
+        }
+
+        let full_options = SyncOptions {
+            force_full_sync: true,
+            ..options
+        };
+        let (mut result, _) = self
+            .sync_portal_once(full_options, reporter, cancel_token)
+            .await?;
+        // The full pass sees the rows just written as unchanged.
+        let written = incremental.stats.created + incremental.stats.updated;
+        result.stats.created += incremental.stats.created;
+        result.stats.updated += incremental.stats.updated;
+        result.stats.unchanged = result.stats.unchanged.saturating_sub(written);
+        Ok(result)
+    }
+
+    /// Whether the store holds more live datasets than the portal counts.
+    ///
+    /// A portal count below half of the stored rows is reported but not trusted:
+    /// a portal that is empty or rebuilding its index must not get its catalog
+    /// marked stale.
+    async fn removals_suspected(&self, options: SyncOptions<'_>) -> bool {
+        let portal_url = options.portal_url;
+        let counts = async {
+            let client = self.portal_factory.create(
+                portal_url,
+                options.portal_type,
+                options.language,
+                options.profile,
+                options.sparql_endpoint,
+                options.ogc_endpoint,
+            )?;
+            if !client.count_matches_catalog() {
+                return Ok(None);
+            }
+            let live = self.store.count_live_datasets(portal_url).await?;
+            Ok::<_, AppError>(Some((live, client.dataset_count().await?)))
+        };
+
+        match counts.await {
+            Ok(Some((live, on_portal))) if live > on_portal => {
+                let trusted = on_portal >= live.div_ceil(2);
+                tracing::warn!(
+                    portal = portal_url,
+                    live,
+                    on_portal,
+                    full_sync = trusted,
+                    "Stored datasets exceed the portal's count"
+                );
+                trusted
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(
+                    portal = portal_url,
+                    %error,
+                    "Could not compare stored datasets with the portal's count"
+                );
+                false
+            }
+        }
+    }
+
+    /// Runs one pass and returns the mode it ran in, if it got that far.
+    async fn sync_portal_once<R: ProgressReporter>(
+        &self,
+        options: SyncOptions<'_>,
+        reporter: &R,
+        cancel_token: CancellationToken,
+    ) -> Result<(SyncResult, Option<SyncMode>), AppError> {
         let SyncOptions {
             portal_url,
             url_template,
@@ -617,7 +700,7 @@ where
             {
                 tracing::warn!(error = %e, "Failed to record cancelled sync status");
             }
-            return Ok(SyncResult::cancelled(SyncStats::default()));
+            return Ok((SyncResult::cancelled(SyncStats::default()), None));
         }
 
         let portal_client = self.portal_factory.create(
@@ -649,7 +732,7 @@ where
             {
                 tracing::warn!(error = %e, "Failed to record cancelled sync status");
             }
-            return Ok(SyncResult::cancelled(SyncStats::default()));
+            return Ok((SyncResult::cancelled(SyncStats::default()), Some(sync_mode)));
         }
 
         let existing_hashes = self.store.get_hashes_for_portal(portal_url).await?;
@@ -679,7 +762,7 @@ where
             {
                 tracing::warn!(error = %e, "Failed to record sync status");
             }
-            return Ok(SyncResult::completed(SyncStats::default()));
+            return Ok((SyncResult::completed(SyncStats::default()), Some(sync_mode)));
         }
 
         let stats = Arc::new(AtomicSyncStats::new());
@@ -1107,7 +1190,7 @@ where
                     failed = final_stats.failed,
                     "Dry run cancelled — no changes written"
                 );
-                return Ok(SyncResult::cancelled(final_stats));
+                return Ok((SyncResult::cancelled(final_stats), Some(sync_mode)));
             } else if let Some(reason) = truncated_reason {
                 tracing::error!(
                     portal = portal_url,
@@ -1119,7 +1202,7 @@ where
                     %reason,
                     "Dry run ended with a partial catalogue — no changes written"
                 );
-                return Ok(SyncResult::truncated(final_stats, reason));
+                return Ok((SyncResult::truncated(final_stats, reason), Some(sync_mode)));
             } else {
                 tracing::info!(
                     portal = portal_url,
@@ -1129,7 +1212,7 @@ where
                     failed = final_stats.failed,
                     "Dry run complete — no changes written"
                 );
-                return Ok(SyncResult::completed(final_stats));
+                return Ok((SyncResult::completed(final_stats), Some(sync_mode)));
             }
         }
 
@@ -1215,11 +1298,11 @@ where
                 processed = final_stats.total(),
                 "Sync cancelled - partial progress saved"
             );
-            Ok(SyncResult::cancelled(final_stats))
+            Ok((SyncResult::cancelled(final_stats), Some(sync_mode)))
         } else if let Some(reason) = truncated_reason {
-            Ok(SyncResult::truncated(final_stats, reason))
+            Ok((SyncResult::truncated(final_stats, reason), Some(sync_mode)))
         } else {
-            Ok(SyncResult::completed(final_stats))
+            Ok((SyncResult::completed(final_stats), Some(sync_mode)))
         }
     }
 

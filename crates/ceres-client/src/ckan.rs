@@ -1510,6 +1510,10 @@ impl ceres_core::traits::PortalClient for CkanClient {
     async fn dataset_count(&self) -> Result<usize, AppError> {
         self.dataset_count().await
     }
+
+    fn count_matches_catalog(&self) -> bool {
+        true
+    }
 }
 
 /// Factory for creating CKAN portal clients.

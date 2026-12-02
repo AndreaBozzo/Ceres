@@ -209,6 +209,15 @@ pub trait PortalClient: Send + Sync + Clone {
     fn dataset_count(&self) -> impl Future<Output = Result<usize, AppError>> + Send {
         async { Err(AppError::Generic("dataset_count not supported".to_string())) }
     }
+
+    /// Whether [`dataset_count`](Self::dataset_count) counts the same records
+    /// that a full sync stores.
+    ///
+    /// When true, an incremental sync that leaves more live rows than the portal
+    /// counts is followed by a full sync, which marks the removed ones stale.
+    fn count_matches_catalog(&self) -> bool {
+        false
+    }
 }
 
 /// Factory for creating portal clients.
@@ -345,6 +354,18 @@ pub trait DatasetStore: Send + Sync + Clone {
         portal_url: &str,
         seen_ids: &[String],
     ) -> impl Future<Output = Result<u64, AppError>> + Send;
+
+    /// Counts the datasets of a portal that are not marked stale.
+    fn count_live_datasets(
+        &self,
+        _portal_url: &str,
+    ) -> impl Future<Output = Result<usize, AppError>> + Send {
+        async {
+            Err(AppError::Generic(
+                "count_live_datasets not supported".to_string(),
+            ))
+        }
+    }
 
     /// Inserts or updates a dataset.
     ///

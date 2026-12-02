@@ -374,6 +374,8 @@ Stale datasets are:
 
 Stale detection only runs on full syncs because incremental syncs fetch only modified datasets and cannot definitively determine which datasets have been removed.
 
+On CKAN portals, a completed incremental sync is followed by a full one when Ceres holds more live datasets than the portal counts. If the portal counts fewer than half of them, Ceres only logs a warning, because a portal that is empty or rebuilding its index looks the same. Other portal families need a periodic `--full-sync`.
+
 ## Protocol-specific behavior
 
 The exact harvest behavior depends on the portal client:

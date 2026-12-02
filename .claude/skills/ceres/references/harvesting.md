@@ -122,7 +122,7 @@ Stale datasets are:
 - **Excluded from pending embeddings** (partial index filters them out)
 - **Not deleted** — soft-marked so they can be recovered if re-published
 
-Stale detection only runs on full syncs because incremental syncs only fetch modified datasets and cannot definitively determine which datasets have been removed.
+Stale detection only runs on full syncs because incremental syncs only fetch modified datasets and cannot definitively determine which datasets have been removed. On CKAN (`count_matches_catalog()`), a completed incremental sync is followed by a full one when live rows exceed the portal's count, unless that count is below half of them.
 
 The `StaleDetected { count }` harvest event reports how many datasets were newly marked stale.
 

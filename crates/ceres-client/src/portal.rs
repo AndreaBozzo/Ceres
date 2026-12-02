@@ -346,6 +346,21 @@ impl PortalClient for PortalClientEnum {
         }
     }
 
+    fn count_matches_catalog(&self) -> bool {
+        match self {
+            Self::Ckan(c) => c.count_matches_catalog(),
+            Self::Dcat(_)
+            | Self::SparqlDcat(_)
+            | Self::DataJson(_)
+            | Self::Socrata(_)
+            | Self::OpenDataSoft(_)
+            | Self::ArcGis(_)
+            | Self::OgcRecords(_)
+            | Self::Stac(_)
+            | Self::Sdmx(_) => false,
+        }
+    }
+
     async fn dataset_count(&self) -> Result<usize, AppError> {
         match self {
             Self::Ckan(c) => c.dataset_count().await,

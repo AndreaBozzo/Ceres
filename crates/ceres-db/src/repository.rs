@@ -232,6 +232,18 @@ impl DatasetRepository {
         Ok(hash_map)
     }
 
+    /// Counts the datasets of a portal that are not marked stale.
+    pub async fn count_live_datasets(&self, portal_url: &str) -> Result<usize, AppError> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM datasets WHERE source_portal = $1 AND NOT is_stale",
+        )
+        .bind(portal_url)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        usize::try_from(count).map_err(|e| AppError::DatabaseError(e.to_string()))
+    }
+
     /// Updates only the timestamp for unchanged datasets. Returns true if a row was updated.
     pub async fn update_timestamp_only(
         &self,
@@ -1046,6 +1058,10 @@ impl ceres_core::traits::DatasetStore for DatasetRepository {
         seen_ids: &[String],
     ) -> Result<u64, AppError> {
         DatasetRepository::mark_stale_by_exclusion(self, portal_url, seen_ids).await
+    }
+
+    async fn count_live_datasets(&self, portal_url: &str) -> Result<usize, AppError> {
+        DatasetRepository::count_live_datasets(self, portal_url).await
     }
 
     async fn upsert(&self, dataset: &NewDataset) -> Result<Uuid, AppError> {

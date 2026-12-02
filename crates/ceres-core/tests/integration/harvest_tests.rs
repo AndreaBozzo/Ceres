@@ -437,3 +437,93 @@ async fn dry_run_preserves_partial_stream_status() {
     assert!(store.is_empty());
     assert!(store.sync_history.lock().unwrap().is_empty());
 }
+
+fn portal_data(ids: &[&str]) -> Vec<MockPortalData> {
+    ids.iter()
+        .map(|id| MockPortalData {
+            id: id.to_string(),
+            title: format!("Title {id}"),
+            description: None,
+        })
+        .collect()
+}
+
+/// Stores `stored` with a full sync, then syncs incrementally against a portal
+/// that now holds `on_portal` and reports `modified` as changed.
+async fn sync_incrementally(
+    stored: &[&str],
+    on_portal: &[&str],
+    modified: &[&str],
+    count_matches_catalog: bool,
+    dry_run: bool,
+) -> (MockDatasetStore, ceres_core::SyncStats) {
+    let store = MockDatasetStore::new();
+    HarvestService::new(
+        store.clone(),
+        MockPortalClientFactory::new(portal_data(stored)),
+    )
+    .sync_portal(TEST_PORTAL_URL)
+    .await
+    .unwrap();
+
+    let store = store.with_last_sync(chrono::Utc::now());
+    let factory = MockPortalClientFactory::new(portal_data(on_portal))
+        .incremental(modified, count_matches_catalog);
+    let stats = HarvestService::with_config(
+        store.clone(),
+        factory,
+        HarvestConfig {
+            dry_run,
+            ..Default::default()
+        },
+    )
+    .sync_portal(TEST_PORTAL_URL)
+    .await
+    .unwrap();
+    (store, stats)
+}
+
+#[tokio::test]
+async fn incremental_sync_marks_removed_datasets_stale() {
+    let (store, stats) =
+        sync_incrementally(&["a", "b", "c"], &["b", "c", "new"], &["new"], true, false).await;
+
+    assert_eq!(store.stale_ids(), ["a"]);
+    assert_eq!((stats.created, stats.unchanged), (1, 2));
+}
+
+#[tokio::test]
+async fn empty_incremental_sync_marks_removed_datasets_stale() {
+    let (store, _) = sync_incrementally(&["a", "b"], &["b"], &[], true, false).await;
+    assert_eq!(store.stale_ids(), ["a"]);
+}
+
+#[tokio::test]
+async fn incremental_sync_keeps_its_result_without_removals() {
+    let (store, stats) = sync_incrementally(&["a"], &["a", "new"], &["new"], true, false).await;
+    assert!(store.stale_ids().is_empty());
+    // One call from the first full sync, none from the incremental one.
+    assert_eq!(store.stale_mark_calls(), 1);
+    assert_eq!((stats.created, stats.unchanged), (1, 0));
+}
+
+#[tokio::test]
+async fn collapsed_portal_count_does_not_mark_the_catalog_stale() {
+    for on_portal in [&["a"][..], &[]] {
+        let (store, _) = sync_incrementally(&["a", "b", "c"], on_portal, &[], true, false).await;
+        assert!(store.stale_ids().is_empty(), "{on_portal:?}");
+    }
+}
+
+#[tokio::test]
+async fn incomparable_portal_count_is_not_used() {
+    let (store, _) = sync_incrementally(&["a", "b"], &["b"], &[], false, false).await;
+    assert!(store.stale_ids().is_empty());
+}
+
+#[tokio::test]
+async fn dry_run_does_not_follow_up_on_removals() {
+    let (store, stats) = sync_incrementally(&["a", "b"], &["b"], &[], true, true).await;
+    assert!(store.stale_ids().is_empty());
+    assert_eq!(stats.total(), 0, "the incremental pass had nothing to read");
+}

@@ -128,6 +128,14 @@ async fn test_mark_stale_by_exclusion_restores_seen_datasets() {
         .expect("exclusion pass should succeed");
 
     assert_eq!(newly_stale, 1, "only the missing dataset is newly stale");
+    repo.upsert(&sample_new_dataset("elsewhere", "https://other.example"))
+        .await
+        .expect("insert dataset of another portal");
+    assert_eq!(
+        repo.count_live_datasets(portal).await.expect("count live"),
+        1,
+        "stale rows and other portals are not counted"
+    );
 
     let states: Vec<(String, bool)> = sqlx::query_as(
         "SELECT original_id, is_stale FROM datasets WHERE source_portal = $1 ORDER BY original_id",
