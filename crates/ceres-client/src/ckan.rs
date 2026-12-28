@@ -963,6 +963,90 @@ fn ensure_trailing_slash(mut url: Url) -> Url {
     url
 }
 
+// =============================================================================
+// Trait Implementations: PortalClient and PortalClientFactory
+// =============================================================================
+
+impl ceres_core::traits::PortalClient for CkanClient {
+    type PortalData = CkanDataset;
+
+    fn portal_type(&self) -> &'static str {
+        "ckan"
+    }
+
+    fn base_url(&self) -> &str {
+        self.base_url.as_str()
+    }
+
+    async fn list_dataset_ids(&self) -> Result<Vec<String>, AppError> {
+        self.list_package_ids().await
+    }
+
+    async fn get_dataset(&self, id: &str) -> Result<Self::PortalData, AppError> {
+        self.show_package(id).await
+    }
+
+    fn into_new_dataset(
+        data: Self::PortalData,
+        portal_url: &str,
+        url_template: Option<&str>,
+        language: &str,
+    ) -> NewDataset {
+        CkanClient::into_new_dataset(data, portal_url, url_template, language)
+    }
+
+    async fn search_modified_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<Self::PortalData>, AppError> {
+        self.search_modified_since(since).await
+    }
+
+    async fn search_all_datasets(&self) -> Result<Vec<Self::PortalData>, AppError> {
+        self.search_all_datasets().await
+    }
+
+    fn search_all_datasets_stream(&self) -> BoxStream<'_, Result<Vec<Self::PortalData>, AppError>> {
+        self.paginated_search_stream(None)
+    }
+
+    async fn dataset_count(&self) -> Result<usize, AppError> {
+        self.dataset_count().await
+    }
+
+    fn count_matches_catalog(&self) -> bool {
+        true
+    }
+}
+
+/// Factory for creating CKAN portal clients.
+#[derive(Debug, Clone, Default)]
+pub struct CkanClientFactory;
+
+impl CkanClientFactory {}
+
+impl ceres_core::traits::PortalClientFactory for CkanClientFactory {
+    type Client = CkanClient;
+
+    fn create(
+        &self,
+        portal_url: &str,
+        portal_type: ceres_core::config::PortalType,
+        _language: &str,
+        _profile: Option<ceres_core::config::DcatProfile>,
+        _sparql_endpoint: Option<&str>,
+        _ogc_endpoint: Option<&str>,
+    ) -> Result<Self::Client, AppError> {
+        match portal_type {
+            ceres_core::config::PortalType::Ckan => CkanClient::new(portal_url),
+            other => Err(AppError::ConfigError(format!(
+                "CkanClientFactory can only create CKAN clients, but portal type {:?} was requested for URL {}",
+                other, portal_url
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1457,89 +1541,5 @@ mod tests {
         assert!(!first.id.is_empty(), "first dataset id is empty");
         assert!(!first.name.is_empty(), "first dataset name is empty");
         eprintln!("{url}: {count} datasets; first={}", first.name);
-    }
-}
-
-// =============================================================================
-// Trait Implementations: PortalClient and PortalClientFactory
-// =============================================================================
-
-impl ceres_core::traits::PortalClient for CkanClient {
-    type PortalData = CkanDataset;
-
-    fn portal_type(&self) -> &'static str {
-        "ckan"
-    }
-
-    fn base_url(&self) -> &str {
-        self.base_url.as_str()
-    }
-
-    async fn list_dataset_ids(&self) -> Result<Vec<String>, AppError> {
-        self.list_package_ids().await
-    }
-
-    async fn get_dataset(&self, id: &str) -> Result<Self::PortalData, AppError> {
-        self.show_package(id).await
-    }
-
-    fn into_new_dataset(
-        data: Self::PortalData,
-        portal_url: &str,
-        url_template: Option<&str>,
-        language: &str,
-    ) -> NewDataset {
-        CkanClient::into_new_dataset(data, portal_url, url_template, language)
-    }
-
-    async fn search_modified_since(
-        &self,
-        since: DateTime<Utc>,
-    ) -> Result<Vec<Self::PortalData>, AppError> {
-        self.search_modified_since(since).await
-    }
-
-    async fn search_all_datasets(&self) -> Result<Vec<Self::PortalData>, AppError> {
-        self.search_all_datasets().await
-    }
-
-    fn search_all_datasets_stream(&self) -> BoxStream<'_, Result<Vec<Self::PortalData>, AppError>> {
-        self.paginated_search_stream(None)
-    }
-
-    async fn dataset_count(&self) -> Result<usize, AppError> {
-        self.dataset_count().await
-    }
-
-    fn count_matches_catalog(&self) -> bool {
-        true
-    }
-}
-
-/// Factory for creating CKAN portal clients.
-#[derive(Debug, Clone, Default)]
-pub struct CkanClientFactory;
-
-impl CkanClientFactory {}
-
-impl ceres_core::traits::PortalClientFactory for CkanClientFactory {
-    type Client = CkanClient;
-
-    fn create(
-        &self,
-        portal_url: &str,
-        portal_type: ceres_core::config::PortalType,
-        _language: &str,
-        _profile: Option<ceres_core::config::DcatProfile>,
-        _sparql_endpoint: Option<&str>,
-        _ogc_endpoint: Option<&str>,
-    ) -> Result<Self::Client, AppError> {
-        match portal_type {
-            ceres_core::config::PortalType::Ckan => CkanClient::new(portal_url),
-            other => Err(AppError::ConfigError(format!(
-                "CkanClientFactory can only create CKAN clients, but portal type {:?} was requested for URL {}",
-                other, portal_url
-            ))),
-        }
     }
 }
