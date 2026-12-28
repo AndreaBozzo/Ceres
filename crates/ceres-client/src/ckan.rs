@@ -7,6 +7,7 @@
 //! - Socrata API (used by many US cities): <https://dev.socrata.com/>
 //! - DCAT-AP harvester for EU portals: <https://joinup.ec.europa.eu/collection/semantic-interoperability-community-semic/solution/dcat-application-profile-data-portals-europe>
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use ceres_core::HttpConfig;
@@ -14,6 +15,7 @@ use ceres_core::LocalizedField;
 use ceres_core::error::AppError;
 use ceres_core::models::NewDataset;
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
@@ -21,6 +23,36 @@ use serde_json::Value;
 use tokio::time::sleep;
 
 use crate::transport::{credential_redirect_policy, require_secure_key_transport};
+
+/// Why a request failed, as the paging loop needs to know it.
+#[derive(Debug)]
+enum PageError {
+    /// The portal refuses offsets this deep. Retrying cannot help.
+    TooDeep,
+    App(AppError),
+}
+
+impl From<AppError> for PageError {
+    fn from(error: AppError) -> Self {
+        Self::App(error)
+    }
+}
+
+impl From<PageError> for AppError {
+    fn from(error: PageError) -> Self {
+        match error {
+            PageError::TooDeep => Self::Generic("portal pagination limit exceeded".to_string()),
+            PageError::App(error) => error,
+        }
+    }
+}
+
+/// Whether a 429 body reports a fixed paging limit instead of a rate limit.
+/// opendata.swiss answers every offset from 10,000 on with 429 and
+/// "Pagination limit exceeded to protect cluster memory".
+fn is_pagination_limit(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("pagination limit")
+}
 
 /// Generic wrapper for CKAN API responses.
 ///
@@ -115,6 +147,44 @@ fn modified_at(dataset: &CkanDataset) -> Option<DateTime<Utc>> {
                 .map(|value| value.and_utc())
         })
         .ok()
+}
+
+/// Filter for records modified at or after `since`, to the second.
+fn modified_since_filter(since: DateTime<Utc>) -> String {
+    format!(
+        "metadata_modified:[{} TO *]",
+        since.format("%Y-%m-%dT%H:%M:%SZ")
+    )
+}
+
+/// The newest second read so far, and the records in it.
+///
+/// A portal can refuse to page past a fixed offset. Pages arrive oldest first,
+/// so the listing can then go on with a date filter from this second at offset
+/// zero. The filter is inclusive, and `ids` holds what it will return again.
+#[derive(Default)]
+struct Watermark {
+    second: Option<i64>,
+    ids: HashSet<String>,
+}
+
+impl Watermark {
+    /// Drops the records already returned and moves the mark to the last one.
+    fn advance(&mut self, page: &mut Vec<CkanDataset>) {
+        page.retain(|dataset| !self.ids.contains(&dataset.id));
+        for dataset in page {
+            let Some(second) = modified_at(dataset).map(|at| at.timestamp()) else {
+                continue;
+            };
+            if self.second.is_none_or(|current| second > current) {
+                self.second = Some(second);
+                self.ids.clear();
+            }
+            if self.second == Some(second) {
+                self.ids.insert(dataset.id.clone());
+            }
+        }
+    }
 }
 
 /// HTTP client for interacting with CKAN open data portals.
@@ -440,9 +510,9 @@ impl CkanClient {
         &self,
         since: DateTime<Utc>,
     ) -> Result<Vec<CkanDataset>, AppError> {
-        let since_str = since.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let fq = Some(format!("metadata_modified:[{} TO *]", since_str));
-        let datasets = self.paginated_search(fq.as_deref()).await?;
+        let datasets = self
+            .paginated_search(Some(modified_since_filter(since)))
+            .await?;
         if datasets.is_empty() {
             self.verify_nothing_modified_since(since).await?;
         }
@@ -466,7 +536,7 @@ impl CkanClient {
             Err(error) => {
                 tracing::warn!(
                     portal = %self.base_url,
-                    %error,
+                    error = %AppError::from(error),
                     "Could not confirm that the portal has nothing newer"
                 );
                 return Ok(());
@@ -490,91 +560,19 @@ impl CkanClient {
         self.paginated_search(None).await
     }
 
-    /// Core paginated search with page-level rate limit resilience.
-    ///
-    /// Fetches all matching datasets using `package_search`, handling pagination
-    /// and rate limiting at two levels:
-    /// 1. Per-request retries via `request_with_retry` (immediate backoff)
-    /// 2. Per-page retries with longer cooldown when a page is persistently rate-limited
-    ///
-    /// # Arguments
-    ///
-    /// * `fq` - Optional Solr filter query (e.g., `metadata_modified:[... TO *]`)
-    async fn paginated_search(&self, fq: Option<&str>) -> Result<Vec<CkanDataset>, AppError> {
-        let mut page_size: usize = Self::DEFAULT_PAGE_SIZE;
-        let mut all_datasets = Vec::new();
-        let mut start: usize = 0;
-        let mut page_delay = Self::PAGE_DELAY;
-        let mut page_timeout = HttpConfig::from_env().timeout;
-
-        loop {
-            match self
-                .fetch_search_page(
-                    fq,
-                    start,
-                    page_size,
-                    SORT_OLDEST_FIRST,
-                    &mut page_delay,
-                    page_timeout,
-                )
-                .await
-            {
-                Ok((datasets, total_count)) => {
-                    let page_count = datasets.len();
-                    all_datasets.extend(datasets);
-
-                    // Check if we've fetched all results
-                    if start + page_count >= total_count || page_count < page_size {
-                        break;
-                    }
-
-                    start += page_size;
-                    // Recover page size toward the default after a good page.
-                    if page_size < Self::DEFAULT_PAGE_SIZE {
-                        page_size = (page_size * 2).min(Self::DEFAULT_PAGE_SIZE);
-                    }
-                }
-                Err(e) if page_size > Self::MIN_PAGE_SIZE && Self::is_page_size_reducible(&e) => {
-                    // Timeout or truncated response — quarter the page size and
-                    // retry the same offset. Quartering converges faster than
-                    // halving (1000→250→62→15→10 vs 1000→500→250→125→62→31→15→10).
-                    // Also grow the per-request timeout: a slow-but-healthy portal
-                    // needs more time per page, not just fewer rows.
-                    page_size = (page_size / 4).max(Self::MIN_PAGE_SIZE);
-                    page_timeout = (page_timeout * 2).min(Self::MAX_PAGE_TIMEOUT);
-                    tracing::warn!(
-                        new_page_size = page_size,
-                        new_timeout_secs = page_timeout.as_secs(),
-                        offset = start,
-                        error = %e,
-                        "Page failed, reducing page size and growing timeout, retrying"
-                    );
-                    continue;
-                }
-                Err(e) if Self::is_page_size_reducible(&e) => {
-                    // Already at MIN_PAGE_SIZE and still failing — this portal
-                    // can't reliably serve package_search (e.g. response size cap).
-                    // Return a non-retryable error so the caller falls back to
-                    // ID-by-ID fetching.
-                    return Err(AppError::Generic(format!(
-                        "package_search unreliable even at page_size={page_size}: {e}"
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
-
-            // Polite delay between pages to avoid triggering rate limits
-            sleep(page_delay).await;
-        }
-
-        Ok(all_datasets)
+    /// Collects every page of `paginated_search_stream`.
+    async fn paginated_search(&self, fq: Option<String>) -> Result<Vec<CkanDataset>, AppError> {
+        self.paginated_search_stream(fq).try_concat().await
     }
 
     /// Streams datasets page-by-page instead of accumulating into a single Vec.
     ///
     /// Each yielded item is one page of results (up to `page_size` datasets).
     /// Memory is bounded to a single page at a time on the consumer side.
-    /// Uses the same adaptive page size and rate-limit logic as `paginated_search`.
+    /// Failed pages are retried with a smaller page and a longer timeout, and
+    /// rate limits are handled per request and per page (`fetch_search_page`).
+    /// When the portal refuses to page deeper, the listing goes on from the
+    /// newest record read (see [`Watermark`]).
     fn paginated_search_stream(
         &self,
         fq: Option<String>,
@@ -586,6 +584,9 @@ impl CkanClient {
             page_timeout: Duration,
             done: bool,
             fq: Option<String>,
+            watermark: Watermark,
+            /// Second the current date window starts at, once there is one.
+            window: Option<i64>,
         }
 
         let initial = PaginationState {
@@ -595,6 +596,8 @@ impl CkanClient {
             page_timeout: HttpConfig::from_env().timeout,
             done: false,
             fq,
+            watermark: Watermark::default(),
+            window: None,
         };
 
         Box::pin(futures::stream::unfold(
@@ -616,8 +619,19 @@ impl CkanClient {
                         )
                         .await
                     {
-                        Ok((datasets, total_count)) => {
+                        Ok((mut datasets, total_count)) => {
                             let page_count = datasets.len();
+
+                            // The window starts at a record already read, so an
+                            // empty one means the portal ignored the filter.
+                            if state.window.is_some() && state.start == 0 && page_count == 0 {
+                                state.done = true;
+                                let error = AppError::Generic(
+                                    "pagination limit reached, and the metadata_modified filter returned no datasets".to_string(),
+                                );
+                                return Some((Err(error), state));
+                            }
+                            state.watermark.advance(&mut datasets);
 
                             if state.start + page_count >= total_count
                                 || page_count < state.page_size
@@ -641,7 +655,32 @@ impl CkanClient {
 
                             return Some((Ok(datasets), state));
                         }
-                        Err(e)
+                        Err(PageError::TooDeep) => {
+                            let Some(second) = state
+                                .watermark
+                                .second
+                                .filter(|second| Some(*second) != state.window)
+                            else {
+                                state.done = true;
+                                let error = AppError::Generic(format!(
+                                    "portal refuses to page past offset {}, and the records read so far give no later date to continue from",
+                                    state.start
+                                ));
+                                return Some((Err(error), state));
+                            };
+                            let since = DateTime::from_timestamp(second, 0).unwrap_or_default();
+                            tracing::info!(
+                                portal = %self.base_url,
+                                offset = state.start,
+                                %since,
+                                "Portal pagination limit reached, continuing from the newest record read"
+                            );
+                            state.fq = Some(modified_since_filter(since));
+                            state.window = Some(second);
+                            state.start = 0;
+                            sleep(state.page_delay).await;
+                        }
+                        Err(PageError::App(e))
                             if state.page_size > Self::MIN_PAGE_SIZE
                                 && Self::is_page_size_reducible(&e) =>
                         {
@@ -657,7 +696,7 @@ impl CkanClient {
                             );
                             continue; // retry same offset with smaller page
                         }
-                        Err(e) if Self::is_page_size_reducible(&e) => {
+                        Err(PageError::App(e)) if Self::is_page_size_reducible(&e) => {
                             state.done = true;
                             return Some((
                                 Err(AppError::Generic(format!(
@@ -667,7 +706,7 @@ impl CkanClient {
                                 state,
                             ));
                         }
-                        Err(e) => {
+                        Err(PageError::App(e)) => {
                             state.done = true;
                             return Some((Err(e), state));
                         }
@@ -702,7 +741,7 @@ impl CkanClient {
         sort: &str,
         page_delay: &mut Duration,
         request_timeout: Duration,
-    ) -> Result<(Vec<CkanDataset>, usize), AppError> {
+    ) -> Result<(Vec<CkanDataset>, usize), PageError> {
         let mut url = self.action_endpoint("package_search")?;
 
         {
@@ -725,7 +764,7 @@ impl CkanClient {
                     page_result = Some(Ok(resp));
                     break;
                 }
-                Err(AppError::RateLimitExceeded)
+                Err(PageError::App(AppError::RateLimitExceeded))
                     if page_attempt < Self::PAGE_RATE_LIMIT_RETRIES =>
                 {
                     let cooldown = Self::PAGE_RATE_LIMIT_COOLDOWN * (page_attempt + 1);
@@ -742,7 +781,7 @@ impl CkanClient {
         let resp = match page_result {
             Some(Ok(resp)) => resp,
             Some(Err(e)) => return Err(e),
-            None => return Err(AppError::RateLimitExceeded),
+            None => return Err(AppError::RateLimitExceeded.into()),
         };
 
         let ckan_resp: CkanResponse<PackageSearchResult> = resp
@@ -753,7 +792,8 @@ impl CkanClient {
         if !ckan_resp.success {
             return Err(AppError::Generic(
                 "CKAN package_search returned success: false".to_string(),
-            ));
+            )
+            .into());
         }
 
         Ok((ckan_resp.result.results, ckan_resp.result.count))
@@ -771,7 +811,7 @@ impl CkanClient {
         &self,
         url: &Url,
         request_timeout: Duration,
-    ) -> Result<reqwest::Response, AppError> {
+    ) -> Result<reqwest::Response, PageError> {
         let http_config = HttpConfig::from_env();
         let max_retries = http_config.max_retries;
         let base_delay = http_config.retry_base_delay;
@@ -796,22 +836,25 @@ impl CkanClient {
 
                     if status == StatusCode::TOO_MANY_REQUESTS {
                         last_error = AppError::RateLimitExceeded;
+                        let retry_after = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .map(Self::retry_after_delay);
+                        if is_pagination_limit(&resp.text().await.unwrap_or_default()) {
+                            return Err(PageError::TooDeep);
+                        }
                         if attempt < effective_max {
                             // Respect Retry-After header if present, otherwise exponential backoff (capped)
-                            let delay = resp
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .map(Self::retry_after_delay)
-                                .unwrap_or_else(|| {
-                                    (base_delay * 2_u32.pow(attempt)).min(Self::MAX_RETRY_DELAY)
-                                });
+                            let delay = retry_after.unwrap_or_else(|| {
+                                (base_delay * 2_u32.pow(attempt)).min(Self::MAX_RETRY_DELAY)
+                            });
                             sleep(delay).await;
                             continue;
                         }
 
-                        return Err(AppError::RateLimitExceeded);
+                        return Err(last_error.into());
                     }
 
                     if status.is_server_error() {
@@ -830,7 +873,8 @@ impl CkanClient {
                         "HTTP {} from {}",
                         status.as_u16(),
                         Self::redacted_url(url)
-                    )));
+                    ))
+                    .into());
                 }
                 Err(e) => {
                     if e.is_timeout() {
@@ -851,7 +895,7 @@ impl CkanClient {
             }
         }
 
-        Err(last_error)
+        Err(last_error.into())
     }
 
     /// Converts a CKAN dataset into Ceres' internal `NewDataset` model.
@@ -1521,6 +1565,130 @@ mod tests {
         )));
     }
 
+    /// A portal with one record per entry of `seconds`, its modification time.
+    /// It answers 429 from offset 1,000 on. `filter` says whether it honours the date filter.
+    struct CappedPortal {
+        seconds: Vec<i64>,
+        filter: bool,
+    }
+
+    impl wiremock::Respond for CappedPortal {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let query: std::collections::HashMap<_, _> =
+                request.url.query_pairs().into_owned().collect();
+            let start: usize = query["start"].parse().unwrap();
+            let rows: usize = query["rows"].parse().unwrap();
+            if start >= 1_000 {
+                return wiremock::ResponseTemplate::new(429)
+                    .insert_header("retry-after", "0")
+                    .set_body_string("Pagination limit exceeded to protect cluster memory");
+            }
+            let since = query.get("fq").map(|fq| {
+                let from = fq.strip_prefix("metadata_modified:[").unwrap();
+                from.strip_suffix(" TO *]")
+                    .unwrap()
+                    .parse::<DateTime<Utc>>()
+                    .unwrap()
+                    .timestamp()
+            });
+            let matching: Vec<_> = self
+                .seconds
+                .iter()
+                .enumerate()
+                .filter(|(_, second)| since.is_none_or(|since| self.filter && **second >= since))
+                .collect();
+            let results: Vec<_> = matching
+                .iter()
+                .skip(start)
+                .take(rows)
+                .map(|(id, second)| {
+                    let at = DateTime::from_timestamp(**second, 250_000_000).unwrap();
+                    serde_json::json!({
+                        "id": id.to_string(), "name": id.to_string(), "title": "T",
+                        "metadata_modified": at.format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
+                    })
+                })
+                .collect();
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true, "result": {"count": matching.len(), "results": results}
+            }))
+        }
+    }
+
+    async fn capped_portal(
+        seconds: Vec<i64>,
+        filter: bool,
+        since: Option<i64>,
+    ) -> (Result<Vec<usize>, AppError>, usize) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(CappedPortal { seconds, filter })
+            .mount(&server)
+            .await;
+        let client = CkanClient::new(&server.uri()).unwrap();
+        let datasets = match since {
+            Some(since) => {
+                let since = DateTime::from_timestamp(since, 0).unwrap();
+                client.search_modified_since(since).await
+            }
+            None => client.search_all_datasets().await,
+        };
+        let ids = datasets.map(|all| all.iter().map(|d| d.id.parse().unwrap()).collect());
+        (ids, server.received_requests().await.unwrap().len())
+    }
+
+    #[tokio::test]
+    async fn test_listing_goes_on_past_a_pagination_limit() {
+        // Records 990 to 1009 share a second, so the limit cuts through them.
+        let seconds: Vec<i64> = (0..1_500)
+            .map(|i| if (990..1_010).contains(&i) { 990 } else { i })
+            .collect();
+
+        let (ids, requests) = capped_portal(seconds.clone(), true, None).await;
+        assert_eq!(ids.unwrap(), (0..1_500).collect::<Vec<_>>());
+        assert_eq!(requests, 3, "page, refusal, rest");
+
+        // The same for an incremental sync, which starts with a filter.
+        let (ids, _) = capped_portal(seconds, true, Some(100)).await;
+        assert_eq!(ids.unwrap(), (100..1_500).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_an_unreachable_rest_of_the_catalog_is_an_error() {
+        // The portal drops the date filter.
+        let (ids, _) = capped_portal((0..1_500).collect(), false, None).await;
+        assert!(
+            ids.unwrap_err()
+                .to_string()
+                .contains("returned no datasets")
+        );
+
+        // More records in one second than the portal lets through.
+        let (ids, requests) = capped_portal(vec![7; 1_500], true, None).await;
+        assert!(ids.unwrap_err().to_string().contains("no later date"));
+        assert_eq!(requests, 4);
+    }
+
+    #[tokio::test]
+    async fn test_an_ordinary_rate_limit_is_still_retried() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(429)
+                    .insert_header("retry-after", "0")
+                    .set_body_string("Too many requests"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(newest_record("2026-11-30T02:00:18"))
+            .mount(&server)
+            .await;
+        let client = CkanClient::new(&server.uri()).unwrap();
+        assert_eq!(client.search_all_datasets().await.unwrap().len(), 1);
+    }
+
     // ---- Integration smoke test (requires network) -------------------------
 
     #[tokio::test]
@@ -1540,6 +1708,12 @@ mod tests {
         let first = &datasets[0];
         assert!(!first.id.is_empty(), "first dataset id is empty");
         assert!(!first.name.is_empty(), "first dataset name is empty");
-        eprintln!("{url}: {count} datasets; first={}", first.name);
+        let distinct: HashSet<_> = datasets.iter().map(|d| &d.id).collect();
+        eprintln!(
+            "{url}: {count} datasets on the portal, {} read, {} distinct; first={}",
+            datasets.len(),
+            distinct.len(),
+            first.name
+        );
     }
 }

@@ -134,6 +134,7 @@ The CKAN client uses adaptive page size reduction to handle portals that truncat
 - **On Timeout or NetworkError**: quarters the page size (1000 → 250 → 62 → 15 → 10)
 - **Minimum page size**: 10 rows
 - **On other errors** (rate limits, client errors): no reduction, error propagated
+- **On a pagination limit** (a 429 whose body says so, as opendata.swiss sends from offset 10,000 on): no retry, the listing goes on from the newest `metadata_modified` read
 
 This converges faster than halving (5 vs 8 iterations) and handles portals with resource-heavy datasets at specific offsets.
 
